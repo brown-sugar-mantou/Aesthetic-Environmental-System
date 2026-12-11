@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
+<link rel="icon" type="image/png" href="mail-logo.png">
 <title>南投縣美質環境推動計畫</title>
 <style>
 *{box-sizing:border-box}
@@ -25,6 +26,8 @@ h2{margin:0;font-size:22px}
 .links button:disabled{color:#667383;text-decoration:none;cursor:default;opacity:1}
 #msg{margin:10px 0 0;min-height:1.7em;text-align:center;color:#b3261e}
 #msg.good{color:#3d6514}
+#bar{height:6px;margin:12px 0 0;border-radius:3px;background:#e3e8ee;overflow:hidden}
+#bar i{display:block;width:0;height:100%;background:#6aa22e;transition:width .3s}
 label{display:block;margin-top:10px;font-size:14px;color:#667383}
 input,button{display:block;width:100%;font:inherit;border-radius:999px;padding:10px 18px}
 input{margin-top:4px;border:1px solid #c5ced8;background:#f2f4f7}
@@ -118,6 +121,7 @@ input::-ms-reveal{display:none}
 <button>完成</button>
 </form>
 
+<div id="bar" hidden><i></i></div>
 <p id="msg" role="status"></p>
 </div>
 <script>(function unlock(config) {
@@ -127,7 +131,7 @@ input::-ms-reveal{display:none}
   const msg = el('msg');
   const say = (text, good) => { msg.textContent = text; msg.className = good ? 'good' : ''; };
   const busy = on => document.querySelectorAll('.side button').forEach(b => { b.disabled = on || Boolean(b.dataset.wait); });
-  const fail = text => { say(text); busy(false); };
+  const fail = text => { say(text); busy(false); if (el('bar')) el('bar').hidden = true; };
   const view = name => {
     document.querySelectorAll('[data-view]').forEach(f => { f.hidden = f.dataset.view !== name; });
     say('');
@@ -173,12 +177,67 @@ input::-ms-reveal{display:none}
   };
   const unseal = async s => new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:s.iv}, s.lock, s.data));
 
+  /* 資料檔本身是鎖住的，存一份在這台電腦（換新版才重新下載），第二次打開就不用等 */
   let files = null;
-  const download = () => files || (files = Promise.all(config.parts.map(async name => {
-    const res = await fetch(name + '?v=' + config.id);
-    if (!res.ok) throw new Error(name);
-    return res.arrayBuffer();
-  })).then(parts => new Blob(parts).arrayBuffer()).catch(err => { files = null; throw err; }));
+  const bar = el('bar');
+  const progress = pct => {
+    if (!bar) return;
+    bar.hidden = pct === null;
+    if (pct !== null) bar.firstElementChild.style.width = pct + '%';
+  };
+  const CACHE = 'ntbdata', cacheUrl = 'ntb-data-' + config.id;
+  const fromCache = async () => {
+    try {
+      if (!window.caches) return null;
+      const box = await caches.open(CACHE), hit = await box.match(cacheUrl);
+      return hit ? await hit.arrayBuffer() : null;
+    } catch { return null; }
+  };
+  const toCache = async data => {
+    try {
+      if (!window.caches) return;
+      const box = await caches.open(CACHE);
+      await box.put(cacheUrl, new Response(data));
+      for (const old of await box.keys()) if (!old.url.endsWith(cacheUrl)) await box.delete(old);
+    } catch {}
+  };
+  const fetchAll = async () => {
+    const got = config.parts.map(() => 0), size = config.parts.map(() => 0);
+    const tell = () => {
+      const done = got.reduce((a, b) => a + b, 0), total = size.reduce((a, b) => a + b, 0);
+      const allKnown = size.every(Boolean);
+      if (allKnown && total) {
+        const pct = Math.min(99, Math.floor(done / total * 100));
+        progress(pct);
+        say('第一次打開要先下載，' + pct + '%（之後就很快）', true);
+      } else say('下載中 ' + (done / 1048576).toFixed(1) + ' MB…', true);
+    };
+    const parts = await Promise.all(config.parts.map(async (name, x) => {
+      const res = await fetch(name + '?v=' + config.id);
+      if (!res.ok) throw new Error(name);
+      size[x] = Number(res.headers.get('Content-Length')) || 0;
+      if (!res.body || !res.body.getReader) { const b = await res.arrayBuffer(); got[x] = size[x] = b.byteLength; tell(); return b; }
+      const reader = res.body.getReader(), chunks = [];
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        got[x] += value.byteLength;
+        tell();
+      }
+      return new Blob(chunks).arrayBuffer();
+    }));
+    const data = await new Blob(parts).arrayBuffer();
+    toCache(data.slice(0));
+    return data;
+  };
+  const download = () => files || (files = (async () => {
+    const saved = await fromCache();
+    const data = saved || await fetchAll();
+    progress(100);
+    say('正在開啟系統…', true);
+    return data;
+  })().catch(err => { files = null; progress(null); throw err; }));
   const noData = '讀不到資料檔，請確認 data 開頭的檔案都上傳了。';
   const keyFrom = async text => {
     const base = await crypto.subtle.importKey('raw', utf8(text), 'PBKDF2', false, ['deriveKey']);
@@ -442,6 +501,6 @@ input::-ms-reveal{display:none}
   };
   view(config.api ? 'login' : 'site');
   if (document.readyState === 'complete') resume(); else window.addEventListener('load', resume);
-})({"id":"mxil9q2r","salt":"vY7vdDXUQ32cNwELEx0s2Q==","iv":"pHVhf3iI0qIcC/KN","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
+})({"id":"mximf47c","salt":"+71B6z6boAgrCOh7Uy5ZbA==","iv":"88ydoOltuGeN/hth","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
 </body>
 </html>
