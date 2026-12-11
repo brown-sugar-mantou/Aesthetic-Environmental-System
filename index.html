@@ -61,7 +61,6 @@ input::-ms-reveal{display:none}
 <label class="keep"><input type="checkbox" id="akeep">記住這台電腦<small>（公用電腦不要勾）</small></label>
 <button>登入</button>
 <p class="links"><button type="button" data-to="forgot">忘記密碼？</button><button type="button" data-to="register">註冊新帳號</button></p>
-<p class="links"><button type="button" data-to="site" class="quiet">用網站密碼進入</button></p>
 </form>
 <form id="fRegister" data-view="register" hidden novalidate>
 <h2>註冊帳號</h2>
@@ -117,17 +116,9 @@ input::-ms-reveal{display:none}
 <div class="pwbox"><input type="password" id="sitepw" autocomplete="off" required></div>
 <button>完成</button>
 </form>
-<form id="form" data-view="site" hidden>
-<h2>登入</h2>
-<label for="pw">請輸入網站密碼</label>
-<div class="pwbox"><input type="password" id="pw" autocomplete="current-password" required></div>
-<label class="keep"><input type="checkbox" id="keep">記住這台電腦<small>（公用電腦不要勾）</small></label>
-<button id="go">登入</button>
-<div id="backToAccount"><p class="links"><button type="button" data-to="login">改用帳號登入</button></p></div>
-</form>
+
 <p id="msg" role="status"></p>
 </div>
-
 <script>(function unlock(config) {
   const el = id => document.getElementById(id);
   const from64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -205,7 +196,7 @@ input::-ms-reveal{display:none}
     catch { throw new Error('連不上雲端，請檢查網路再試一次。'); }
     if (!out.ok) {
       const old = String(out.error || '').startsWith('通行碼');
-      const err = new Error(old ? '帳號功能還沒開通。可以先按下面的「用網站密碼進入」。' : out.error || '沒有成功，請再試一次。');
+      const err = new Error(old ? '帳號功能還沒開通，請跟管理者說一聲。' : out.error || '沒有成功，請再試一次。');
       err.expired = Boolean(out.expired);
       throw err;
     }
@@ -343,8 +334,8 @@ input::-ms-reveal{display:none}
     });
   }
 
-  /* ---------- 用網站密碼進入 ---------- */
-  onSubmit('form', async () => {
+  /* ---------- 沒有帳號功能時：用密碼進入 ---------- */
+  if (!config.api) onSubmit('form', async () => {
     const data = await getData();
     const typed = el('pw').value.trim();
     let key, plain;
@@ -379,10 +370,14 @@ input::-ms-reveal{display:none}
         el('akeep').checked = true;
       } catch {}
     }
-    if (!info && sealed) {
-      try { el('pw').value = await unseal(sealed); el('keep').checked = true; view('site'); } catch {}
+    if (!config.api && sealed) {
+      try { el('pw').value = await unseal(sealed); el('keep').checked = true; } catch {}
     }
-    if (!saved || (!info && !sealed)) return;   // 登出過：欄位填好了，等使用者按登入
+    /* 以前用網站密碼記住的電腦：清掉，改用帳號登入 */
+    if (config.api && sealed) {
+      try { await store('readwrite', s => { if (!info) s.delete('login'); return s.delete('pw'); }); } catch {}
+    }
+    if (!saved || !(config.api ? info : sealed)) return;   // 登出過：欄位填好了，等使用者按登入
     if (saved.salt !== config.salt) {           // 網站換了新版：用記住的資料直接登入
       auto = true;
       el(info ? 'fLogin' : 'form').requestSubmit();
@@ -406,6 +401,6 @@ input::-ms-reveal{display:none}
   };
   view(config.api ? 'login' : 'site');
   if (document.readyState === 'complete') resume(); else window.addEventListener('load', resume);
-})({"id":"mxiccibv","salt":"dLvAsmD2PcyarsZekOjiLA==","iv":"XP9P5lKmUSjyfqqf","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
+})({"id":"mxiczumc","salt":"oVF2iN5fGDCH7Vk7Gwo5wQ==","iv":"O0t8rxEwn069AKRq","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
 </body>
 </html>
