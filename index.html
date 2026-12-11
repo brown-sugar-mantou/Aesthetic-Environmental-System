@@ -22,7 +22,6 @@ h2{margin:0;font-size:22px}
 .note{margin:8px 0 0;font-size:14px;color:#667383}
 .links{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 18px;margin:12px 0 0}
 .links button{display:inline;width:auto;margin:0;padding:2px 4px;border-radius:4px;background:none;color:#3d6514;font-size:14px;text-decoration:underline}
-.links button.quiet{color:#667383;font-weight:400;font-size:13px}
 .links button:disabled{color:#667383;text-decoration:none;cursor:default;opacity:1}
 #msg{margin:10px 0 0;min-height:1.7em;text-align:center;color:#b3261e}
 #msg.good{color:#3d6514}
@@ -119,6 +118,7 @@ input::-ms-reveal{display:none}
 <label for="sitepw">網站密碼</label>
 <div class="pwbox"><input type="password" id="sitepw" autocomplete="off" required></div>
 <button>完成</button>
+<p class="links"><button type="button" data-to="login">回登入</button></p>
 </form>
 
 <div id="bar" hidden><i></i></div>
@@ -129,12 +129,25 @@ input::-ms-reveal{display:none}
   const from64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const utf8 = text => new TextEncoder().encode(text);
   const msg = el('msg');
+  const bar = el('bar');
+  let isBusy = false, opened = false, touched = false;
+  const timers = {};
+  const stopTimers = () => Object.keys(timers).forEach(id => { clearInterval(timers[id]); delete timers[id]; });
   const say = (text, good) => { msg.textContent = text; msg.className = good ? 'good' : ''; };
-  const busy = on => document.querySelectorAll('.side button').forEach(b => { b.disabled = on || Boolean(b.dataset.wait); });
-  const fail = text => { say(text); busy(false); if (el('bar')) el('bar').hidden = true; };
+  const progress = pct => {
+    if (!bar) return;
+    bar.hidden = pct === null;
+    if (pct !== null) bar.firstElementChild.style.width = pct + '%';
+  };
+  const busy = on => {
+    isBusy = on;
+    document.querySelectorAll('.side button').forEach(b => { b.disabled = on || Boolean(b.dataset.wait); });
+  };
+  const fail = text => { say(text); busy(false); progress(null); };
   const view = name => {
     document.querySelectorAll('[data-view]').forEach(f => { f.hidden = f.dataset.view !== name; });
     say('');
+    progress(null);
     const empty = [...document.querySelectorAll(`[data-view="${name}"] input:not([type=checkbox])`)].find(i => !i.value);
     if (empty) empty.focus();
   };
@@ -154,20 +167,25 @@ input::-ms-reveal{display:none}
     };
     box.append(eye);
   });
+  document.addEventListener('input', () => { touched = true; }, true);
   document.addEventListener('click', e => {
-    const to = e.target.dataset && e.target.dataset.to;
-    if (to) view(to);
+    const btn = e.target && e.target.closest ? e.target.closest('[data-to]') : null;
+    const to = btn && btn.dataset.to;
+    if (to) { touched = true; view(to); }
   });
 
   /* 「記住這台電腦」存在這台電腦的瀏覽器裡：解開用的鑰匙，和鎖起來的帳號密碼（登出後用它填回欄位） */
   const store = (mode, run) => new Promise((resolve, reject) => {
     const open = indexedDB.open('ntblogin', 1);
-    open.onupgradeneeded = () => open.result.createObjectStore('k');
+    open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains('k')) open.result.createObjectStore('k'); };
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
-      const db = open.result, tx = db.transaction('k', mode), op = run(tx.objectStore('k'));
-      tx.oncomplete = () => { db.close(); resolve(op && op.result); };
-      tx.onabort = () => { db.close(); reject(tx.error); };
+      const db = open.result;
+      try {
+        const tx = db.transaction('k', mode), op = run(tx.objectStore('k'));
+        tx.oncomplete = () => { db.close(); resolve(op && op.result); };
+        tx.onabort = () => { db.close(); reject(tx.error); };
+      } catch (err) { db.close(); reject(err); }
     };
   });
   const seal = async text => {
@@ -178,14 +196,9 @@ input::-ms-reveal{display:none}
   const unseal = async s => new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:s.iv}, s.lock, s.data));
 
   /* 資料檔本身是鎖住的，存一份在這台電腦（換新版才重新下載），第二次打開就不用等 */
-  let files = null;
-  const bar = el('bar');
-  const progress = pct => {
-    if (!bar) return;
-    bar.hidden = pct === null;
-    if (pct !== null) bar.firstElementChild.style.width = pct + '%';
-  };
+  let files = null, fromDiskCache = false;
   const CACHE = 'ntbdata', cacheUrl = 'ntb-data-' + config.id;
+  const fullCacheUrl = () => { try { return new URL(cacheUrl, location.href).href; } catch { return cacheUrl; } };
   const fromCache = async () => {
     try {
       if (!window.caches) return null;
@@ -193,51 +206,79 @@ input::-ms-reveal{display:none}
       return hit ? await hit.arrayBuffer() : null;
     } catch { return null; }
   };
-  const toCache = async data => {
+  const clearCache = async () => {
+    files = null;
+    fromDiskCache = false;
     try {
       if (!window.caches) return;
       const box = await caches.open(CACHE);
+      await box.delete(cacheUrl);
+    } catch {}
+  };
+  const toCache = async data => {
+    try {
+      if (!window.caches) return;
+      const box = await caches.open(CACHE), keep = fullCacheUrl();
+      // 先刪舊版快取再寫入新檔，避免換版瞬間佔用雙倍儲存配額
+      for (const old of await box.keys()) if (old.url !== keep) await box.delete(old);
       await box.put(cacheUrl, new Response(data));
-      for (const old of await box.keys()) if (!old.url.endsWith(cacheUrl)) await box.delete(old);
     } catch {}
   };
   const fetchAll = async () => {
     const got = config.parts.map(() => 0), size = config.parts.map(() => 0);
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    let aborted = false, lastMsg = '', lastPct = -1;
     const tell = () => {
+      if (aborted) return;
       const done = got.reduce((a, b) => a + b, 0), total = size.reduce((a, b) => a + b, 0);
       const allKnown = size.every(Boolean);
       if (allKnown && total) {
         const pct = Math.min(99, Math.floor(done / total * 100));
-        progress(pct);
-        say('第一次打開要先下載，' + pct + '%（之後就很快）', true);
-      } else say('下載中 ' + (done / 1048576).toFixed(1) + ' MB…', true);
-    };
-    const parts = await Promise.all(config.parts.map(async (name, x) => {
-      const res = await fetch(name + '?v=' + config.id);
-      if (!res.ok) throw new Error(name);
-      size[x] = Number(res.headers.get('Content-Length')) || 0;
-      if (!res.body || !res.body.getReader) { const b = await res.arrayBuffer(); got[x] = size[x] = b.byteLength; tell(); return b; }
-      const reader = res.body.getReader(), chunks = [];
-      for (;;) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got[x] += value.byteLength;
-        tell();
+        if (pct !== lastPct) {
+          lastPct = pct;
+          progress(pct);
+          say('第一次打開要先下載，' + pct + '%（之後就很快）', true);
+        }
+      } else {
+        const text = '下載中 ' + (done / 1048576).toFixed(1) + ' MB…';
+        if (text !== lastMsg) { lastMsg = text; say(text, true); }
       }
-      return new Blob(chunks).arrayBuffer();
-    }));
+    };
+    let parts;
+    try {
+      parts = await Promise.all(config.parts.map(async (name, x) => {
+        const res = await fetch(name + '?v=' + config.id, ctrl ? {signal: ctrl.signal} : undefined);
+        if (!res.ok) throw new Error(name);
+        size[x] = Number(res.headers.get('Content-Length')) || 0;
+        if (!res.body || !res.body.getReader) { const b = await res.arrayBuffer(); got[x] = size[x] = b.byteLength; tell(); return b; }
+        const reader = res.body.getReader(), chunks = [];
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done || aborted) break;
+          chunks.push(value);
+          got[x] += value.byteLength;
+          tell();
+        }
+        if (aborted) throw new Error('aborted');
+        return new Blob(chunks).arrayBuffer();
+      }));
+    } catch (err) {
+      aborted = true;
+      if (ctrl) ctrl.abort();
+      throw err;
+    }
     const data = await new Blob(parts).arrayBuffer();
-    toCache(data.slice(0));
+    await toCache(data);
     return data;
   };
   const download = () => files || (files = (async () => {
     const saved = await fromCache();
+    fromDiskCache = Boolean(saved);
     const data = saved || await fetchAll();
     progress(100);
     say('正在開啟系統…', true);
     return data;
-  })().catch(err => { files = null; progress(null); throw err; }));
+  })().catch(err => { files = null; fromDiskCache = false; progress(null); throw err; }));
   const noData = '讀不到資料檔，請確認 data 開頭的檔案都上傳了。';
   const keyFrom = async text => {
     const base = await crypto.subtle.importKey('raw', utf8(text), 'PBKDF2', false, ['deriveKey']);
@@ -252,8 +293,18 @@ input::-ms-reveal{display:none}
   };
   const api = async body => {
     let out;
-    try { out = await (await fetch(config.api, {method:'POST', body:JSON.stringify(body)})).json(); }
-    catch { throw new Error('連不上雲端，請檢查網路再試一次。'); }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 30000) : null;
+    try {
+      const res = await fetch(config.api, {method:'POST', body:JSON.stringify(body), signal:ctrl ? ctrl.signal : undefined});
+      out = await res.json();
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('雲端回應太久，請稍後再試一次。');
+      throw new Error('連不上雲端，請檢查網路再試一次。');
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!out || typeof out !== 'object') throw new Error('連不上雲端，請檢查網路再試一次。');
     if (!out.ok) {
       const old = String(out.error || '').startsWith('通行碼');
       const err = new Error(old ? '帳號功能還沒開通，請跟管理者說一聲。' : out.error || '沒有成功，請再試一次。');
@@ -265,30 +316,47 @@ input::-ms-reveal{display:none}
   /* 每個表單送出時：鎖住按鈕、出錯就顯示原因 */
   const onSubmit = (id, run) => {
     const form = el(id);
+    if (!form) return;
     form.onsubmit = async e => {
       e.preventDefault();
+      if (isBusy) return;
+      touched = true;
       busy(true);
       say('請稍等…', true);
       if (!window.crypto || !crypto.subtle) return fail('請用 https 開頭的網址打開。');
-      try { await run(); busy(false); }
-      catch (err) { fail(err.message); }
+      try { await run(); if (!opened) busy(false); }
+      catch (err) { if (!opened) fail(err.message || '沒有成功，請再試一次。'); }
     };
   };
 
   let auto = false;   // 程式用記住的資料自己登入時，不用再問「你是哪一位」
   const show = async (plain, user, typed) => {
+    if (typeof DecompressionStream === 'undefined') throw new Error('瀏覽器版本太舊，請更新後再開啟。');
     const html = await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
     try {
       sessionStorage.setItem('ntbweb', '1');
       if (typed) sessionStorage.setItem('ntbfresh', '1');
+      else sessionStorage.removeItem('ntbfresh');
       if (user) sessionStorage.setItem('ntbuser', JSON.stringify({acc:user.acc, name:user.name, role:user.role, token:user.token, api:config.api}));
       else sessionStorage.removeItem('ntbuser');
     } catch {}
+    stopTimers();
+    opened = true;
     document.open();
     document.write(html);
     document.close();
   };
   const getData = () => download().catch(() => { throw new Error(noData); });
+  const decryptWithRetry = async key => {
+    let data = await getData();
+    try { return await decrypt(key, data); }
+    catch (err) {
+      if (!fromDiskCache) throw err;
+      await clearCache();
+      data = await getData();
+      return await decrypt(key, data);
+    }
+  };
 
   /* ---------- 用帳號登入 ---------- */
   let waiting = null;   // 管理者第一次登入，還要輸入一次網站密碼
@@ -308,46 +376,52 @@ input::-ms-reveal{display:none}
     view('setkey');
     if (note) say(note);
   };
-  const enter = async (user, password, wanted) => {
+  const enter = async (user, password, wanted, typed) => {
     const admin = user.role === 'admin';
     if (!user.siteKey) {
       if (admin) return askSiteKey(user, password, wanted);
       throw new Error('管理者還沒做完最後設定，請跟管理者說一聲。');
     }
     say('打開中，請稍等…', true);
-    const data = await getData();
     const key = await keyFrom(user.siteKey);
     let plain;
-    try { plain = await decrypt(key, data); }
-    catch {
+    try { plain = await decryptWithRetry(key); }
+    catch (err) {
+      if (err && err.message === noData) throw err;
       if (admin) return askSiteKey(user, password, wanted, '網站密碼換過了，請輸入一次新的。');
       throw new Error('網站剛換了密碼，要請管理者先登入一次。');
     }
     await remember(key, user, password, wanted);
-    await show(plain, user, !auto);
+    await show(plain, user, typed);
   };
 
   if (config.api) {
     onSubmit('fLogin', async () => {
-      const password = el('apw').value;
-      let user;
-      try { user = await api({action:'acct.login', acc:el('acc').value.trim(), pw:await scramble(password)}); }
-      catch (err) { auto = false; throw err; }
-      await enter(user, password, el('akeep').checked);
+      const isAuto = auto;
+      auto = false;
+      const acc = el('acc').value.trim().toLowerCase(), password = el('apw').value;
+      if (!acc) throw new Error('請填帳號。');
+      if (!password) throw new Error('請填密碼。');
+      const user = await api({action:'acct.login', acc, pw:await scramble(password)});
+      await enter(user, password, el('akeep').checked, !isAuto);
     });
     onSubmit('fSetKey', async () => {
+      if (!waiting) { view('login'); throw new Error('請先登入管理者帳號。'); }
       const typed = el('sitepw').value.trim();
-      const data = await getData();
+      if (!typed) throw new Error('請填網站密碼。');
       const key = await keyFrom(typed);
       let plain;
-      try { plain = await decrypt(key, data); } catch { throw new Error('網站密碼不對。'); }
+      try { plain = await decryptWithRetry(key); }
+      catch (err) {
+        if (err && err.message === noData) throw err;
+        throw new Error('網站密碼不對。');
+      }
       await api({action:'acct.setkey', acc:waiting.user.acc, token:waiting.user.token, siteKey:typed});
       await remember(key, waiting.user, waiting.password, waiting.wanted);
       await show(plain, waiting.user, true);
     });
 
     /* ---------- 重新寄驗證碼：寄出後 60 秒內不能再按 ---------- */
-    const timers = {};
     const cooldown = id => {
       const button = el(id);
       let left = 60;
@@ -359,8 +433,9 @@ input::-ms-reveal{display:none}
           return;
         }
         clearInterval(timers[id]);
+        delete timers[id];
         delete button.dataset.wait;
-        button.disabled = false;
+        button.disabled = isBusy;
         button.textContent = '重新寄驗證碼';
       };
       clearInterval(timers[id]);
@@ -369,6 +444,7 @@ input::-ms-reveal{display:none}
     };
     const resend = (id, body) => {
       el(id).onclick = async () => {
+        if (isBusy) return;
         busy(true);
         say('請稍等…', true);
         try {
@@ -391,7 +467,7 @@ input::-ms-reveal{display:none}
       const acc = el('rAcc').value.trim().toLowerCase(), name = el('rName').value.trim(), mail = el('rMail').value.trim().toLowerCase();
       if (!/^[a-z0-9]{4,20}$/.test(acc)) throw new Error('帳號要用英文或數字，4 到 20 個字。');
       if (!name) throw new Error('請填姓名。');
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail)) throw new Error('請填你的 Gmail。');
+      if (!/^[^@\s<>,;]+@gmail\.com$/.test(mail)) throw new Error('請填 @gmail.com 的信箱。');
       const password = newPassword('rPw', 'rPw2');
       const request = {action:'acct.register', acc, name, mail, pw:await scramble(password)};
       await api(request);
@@ -404,7 +480,10 @@ input::-ms-reveal{display:none}
     });
     resend('rAgain', () => registration);
     onSubmit('fVerify', async () => {
-      const out = await api({action:'acct.verify', acc:registering, code:el('rCode').value.trim()});
+      const code = el('rCode').value.trim();
+      if (!/^\d{6}$/.test(code)) throw new Error('請填 6 位數驗證碼。');
+      const out = await api({action:'acct.verify', acc:registering, code});
+      stopTimers();
       const admin = out.status === 'active';
       el('doneText').textContent = admin ? '你是管理者，現在就可以登入。' : '管理者按「同意」後就能登入，到時會寄信通知你。';
       el('acc').value = registering;
@@ -415,7 +494,7 @@ input::-ms-reveal{display:none}
     /* ---------- 忘記密碼 ---------- */
     let forgetting = '';
     onSubmit('fForgot', async () => {
-      const id = el('fId').value.trim();
+      const id = el('fId').value.trim().toLowerCase();
       if (!id) throw new Error('請填帳號或 Gmail。');
       await api({action:'acct.forgot', id});
       forgetting = id;
@@ -425,9 +504,12 @@ input::-ms-reveal{display:none}
     });
     resend('fAgain', () => ({action:'acct.forgot', id:forgetting}));
     onSubmit('fReset', async () => {
+      const code = el('fCode').value.trim();
+      if (!/^\d{6}$/.test(code)) throw new Error('請填 6 位數驗證碼。');
       const password = newPassword('fPw', 'fPw2');
-      const out = await api({action:'acct.reset', id:forgetting, code:el('fCode').value.trim(), pw:await scramble(password)});
-      el('acc').value = out.acc;
+      const out = await api({action:'acct.reset', id:forgetting, code, pw:await scramble(password)});
+      stopTimers();
+      el('acc').value = out.acc || '';
       el('apw').value = password;
       view('login');
       say('密碼改好了，按「登入」。', true);
@@ -435,12 +517,17 @@ input::-ms-reveal{display:none}
   }
 
   /* ---------- 沒有帳號功能時：用密碼進入 ---------- */
-  if (!config.api) onSubmit('form', async () => {
-    const data = await getData();
+  if (!config.api && el('form')) onSubmit('form', async () => {
+    const isAuto = auto;
+    auto = false;
     const typed = el('pw').value.trim();
+    if (!typed) throw new Error('請輸入網站密碼。');
     let key, plain;
-    try { key = await keyFrom(typed); plain = await decrypt(key, data); }
-    catch { auto = false; throw new Error('密碼不對。（如果剛換新版，請確認所有檔案都一起換了）'); }
+    try { key = await keyFrom(typed); plain = await decryptWithRetry(key); }
+    catch (err) {
+      if (err && err.message === noData) throw err;
+      throw new Error('密碼不對。（如果剛換新版，請確認所有檔案都一起換了）');
+    }
     try {
       const sealed = el('keep').checked ? await seal(typed) : null;
       await store('readwrite', s => {
@@ -450,7 +537,7 @@ input::-ms-reveal{display:none}
         return s.delete('pw');
       });
     } catch {}
-    await show(plain, null, !auto);
+    await show(plain, null, !isAuto);
   });
 
   const resume = async () => {
@@ -461,43 +548,64 @@ input::-ms-reveal{display:none}
       account = await store('readonly', s => s.get('acct'));
       sealed = await store('readonly', s => s.get('pw'));
     } catch { return; }
+    if (touched) return;
     let info = null;
     if (config.api && account) {
       try {
         info = JSON.parse(await unseal(account));
+        if (touched) return;
         el('acc').value = info.acc;
         el('apw').value = info.password;
         el('akeep').checked = true;
       } catch {}
     }
-    if (!config.api && sealed) {
-      try { el('pw').value = await unseal(sealed); el('keep').checked = true; } catch {}
+    if (!config.api && sealed && el('pw')) {
+      try {
+        const pw = await unseal(sealed);
+        if (touched) return;
+        el('pw').value = pw;
+        if (el('keep')) el('keep').checked = true;
+      } catch {}
     }
     /* 以前用網站密碼記住的電腦：清掉，改用帳號登入 */
     if (config.api && sealed) {
       try { await store('readwrite', s => { if (!info) s.delete('login'); return s.delete('pw'); }); } catch {}
     }
-    if (!saved || !(config.api ? info : sealed)) return;   // 登出過：欄位填好了，等使用者按登入
+    if (touched || !saved || !(config.api ? info : sealed)) return;   // 登出過：欄位填好了，等使用者按登入
     if (saved.salt !== config.salt) {           // 網站換了新版：用記住的資料直接登入
+      const target = el(info ? 'fLogin' : 'form');
+      if (!target) return;
       auto = true;
-      el(info ? 'fLogin' : 'form').requestSubmit();
+      if (target.requestSubmit) target.requestSubmit();
+      else target.dispatchEvent(new Event('submit', {cancelable: true}));
       return;
     }
     busy(true);
     say('打開中，請稍等…', true);
     let user = info;
     if (info) {
-      try { user = await api({action:'acct.me', acc:info.acc, token:info.token}); }
+      try { user = {...info, ...await api({action:'acct.me', acc:info.acc, token:info.token})}; }
       catch (err) {
         if (err.expired) {                      // 被停用，或在別的地方改了密碼
           try { await store('readwrite', s => s.delete('login')); } catch {}
+          el('apw').value = '';
           return fail('請重新登入。');
         }
       }                                         // 沒網路：先讓他用上次的身分進去
     }
     let plain;
-    try { plain = await decrypt(saved.key, await getData()); } catch { return fail('請再登入一次。'); }
-    await show(plain, user, false);
+    try {
+      plain = await decryptWithRetry(saved.key);
+    } catch (err) {
+      if (err && err.message === noData) return fail(noData);
+      try { await store('readwrite', s => s.delete('login')); } catch {}
+      return fail('請再登入一次。');
+    }
+    try {
+      await show(plain, user, false);
+    } catch (err) {
+      if (!opened) fail((err && err.message) || '開啟系統失敗，請重新整理再試。');
+    }
   };
   view(config.api ? 'login' : 'site');
   if (document.readyState === 'complete') resume(); else window.addEventListener('load', resume);
