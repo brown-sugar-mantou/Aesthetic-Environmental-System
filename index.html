@@ -22,6 +22,7 @@ h2{margin:0;font-size:22px}
 .links{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 18px;margin:12px 0 0}
 .links button{display:inline;width:auto;margin:0;padding:2px 4px;border-radius:4px;background:none;color:#3d6514;font-size:14px;text-decoration:underline}
 .links button.quiet{color:#667383;font-weight:400;font-size:13px}
+.links button:disabled{color:#667383;text-decoration:none;cursor:default;opacity:1}
 #msg{margin:10px 0 0;min-height:1.7em;text-align:center;color:#b3261e}
 #msg.good{color:#3d6514}
 label{display:block;margin-top:10px;font-size:14px;color:#667383}
@@ -79,11 +80,11 @@ input::-ms-reveal{display:none}
 </form>
 <form id="fVerify" data-view="code" hidden>
 <h2>收一下 Gmail</h2>
-<p class="note">驗證碼寄到 <b id="rSent"></b> 了。沒看到的話找一下垃圾郵件。</p>
+<p class="note">驗證碼寄到 <b id="rSent"></b> 了，10 分鐘內有效。沒看到的話找一下垃圾郵件，或按下面的「重新寄驗證碼」。</p>
 <label for="rCode">6 位數驗證碼</label>
 <input id="rCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
 <button>完成註冊</button>
-<p class="links"><button type="button" data-to="register">回上一步</button></p>
+<p class="links"><button type="button" id="rAgain">重新寄驗證碼</button><button type="button" data-to="register">回上一步</button></p>
 </form>
 <div data-view="done" hidden>
 <h2>註冊好了</h2>
@@ -107,7 +108,7 @@ input::-ms-reveal{display:none}
 <label for="fPw2">再打一次</label>
 <div class="pwbox"><input type="password" id="fPw2" autocomplete="new-password" required></div>
 <button>改密碼</button>
-<p class="links"><button type="button" data-to="login">回登入</button></p>
+<p class="links"><button type="button" id="fAgain">重新寄驗證碼</button><button type="button" data-to="login">回登入</button></p>
 </form>
 <form id="fSetKey" data-view="setkey" hidden>
 <h2>最後一步（只有管理者要做）</h2>
@@ -125,7 +126,7 @@ input::-ms-reveal{display:none}
   const utf8 = text => new TextEncoder().encode(text);
   const msg = el('msg');
   const say = (text, good) => { msg.textContent = text; msg.className = good ? 'good' : ''; };
-  const busy = on => document.querySelectorAll('.side button').forEach(b => { b.disabled = on; });
+  const busy = on => document.querySelectorAll('.side button').forEach(b => { b.disabled = on || Boolean(b.dataset.wait); });
   const fail = text => { say(text); busy(false); };
   const view = name => {
     document.querySelectorAll('[data-view]').forEach(f => { f.hidden = f.dataset.view !== name; });
@@ -286,8 +287,42 @@ input::-ms-reveal{display:none}
       await show(plain, waiting.user, true);
     });
 
+    /* ---------- 重新寄驗證碼：寄出後 60 秒內不能再按 ---------- */
+    const timers = {};
+    const cooldown = id => {
+      const button = el(id);
+      let left = 60;
+      const tick = () => {
+        if (left > 0) {
+          button.dataset.wait = '1';
+          button.disabled = true;
+          button.textContent = '重新寄驗證碼（' + (left--) + ' 秒）';
+          return;
+        }
+        clearInterval(timers[id]);
+        delete button.dataset.wait;
+        button.disabled = false;
+        button.textContent = '重新寄驗證碼';
+      };
+      clearInterval(timers[id]);
+      tick();
+      timers[id] = setInterval(tick, 1000);
+    };
+    const resend = (id, body) => {
+      el(id).onclick = async () => {
+        busy(true);
+        say('請稍等…', true);
+        try {
+          await api(body());
+          cooldown(id);
+          busy(false);
+          say('新的驗證碼寄出了，請用最新那一封。', true);
+        } catch (err) { fail(err.message); }
+      };
+    };
+
     /* ---------- 註冊 ---------- */
-    let registering = '';
+    let registering = '', registration = null;
     const newPassword = (a, b) => {
       if (el(a).value.length < 8) throw new Error('密碼至少要 8 個字。');
       if (el(a).value !== el(b).value) throw new Error('兩次密碼不一樣。');
@@ -299,12 +334,16 @@ input::-ms-reveal{display:none}
       if (!name) throw new Error('請填姓名。');
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail)) throw new Error('請填你的 Gmail。');
       const password = newPassword('rPw', 'rPw2');
-      await api({action:'acct.register', acc, name, mail, pw:await scramble(password)});
+      const request = {action:'acct.register', acc, name, mail, pw:await scramble(password)};
+      await api(request);
+      registration = request;
       registering = acc;
       el('rSent').textContent = mail;
       el('rCode').value = '';
       view('code');
+      cooldown('rAgain');
     });
+    resend('rAgain', () => registration);
     onSubmit('fVerify', async () => {
       const out = await api({action:'acct.verify', acc:registering, code:el('rCode').value.trim()});
       const admin = out.status === 'active';
@@ -323,7 +362,9 @@ input::-ms-reveal{display:none}
       forgetting = id;
       el('fCode').value = el('fPw').value = el('fPw2').value = '';
       view('reset');
+      cooldown('fAgain');
     });
+    resend('fAgain', () => ({action:'acct.forgot', id:forgetting}));
     onSubmit('fReset', async () => {
       const password = newPassword('fPw', 'fPw2');
       const out = await api({action:'acct.reset', id:forgetting, code:el('fCode').value.trim(), pw:await scramble(password)});
@@ -401,6 +442,6 @@ input::-ms-reveal{display:none}
   };
   view(config.api ? 'login' : 'site');
   if (document.readyState === 'complete') resume(); else window.addEventListener('load', resume);
-})({"id":"mxidg37r","salt":"jnT1Y9mXRv2G4egfSEC17g==","iv":"Fj7PxD2YejsaMIeu","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
+})({"id":"mxidqem3","salt":"4xSzyTFeMj9UlIdYYIFS9g==","iv":"+vfkTwBJZZPc5bnf","iterations":600000,"parts":["data-1.bin","data-2.bin"],"api":"https://script.google.com/macros/s/AKfycbzdOHnkxgeI2X1akr1P-5Msz31t_GciHjCdAA39r20cB2r83e7PlVjVz0ehulfLoaTL/exec"});</script>
 </body>
 </html>
